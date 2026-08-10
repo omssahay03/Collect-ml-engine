@@ -1,0 +1,107 @@
+Fixed and validated — gaps now genuinely track what happened at the previous visit instead of being random:
+
+    Previous visit outcome	Median gap to next visit	Rule applied
+    NOT_AVAILABLE	3 days	Retry soon — nothing learned yet
+    PART_PAID	3 days	Customer's engaged and paying — chase the rest quickly
+    REVISIT	4 days	Customer asked for a specific later time
+    DISPUTE	4 days	Reassigned agent's fresh start
+    RTP	6 days	Reassigned agent's fresh start
+    PART_PAID_PTP	6 days	Timed to land near the promised date
+    PTP	8 days	Timed to land near the promised date (committed 3-15 days out)
+    Each of these now comes from a dedicated rule in a new _next_visit_date() function rather than pre-sampling random offsets across the whole case span — the PTP-linked outcomes specifically target the visit near ptp_committed_date, not an arbitrary gap.
+
+
+Rebuilt and validated. Here's a real example from the data — LOAN000007, split by the bank into 3 installments (₹27,900 / ₹25,400 / ₹34,200):
+
+Case	Installment	Agent	Allocated	Status	Target	Collected
+CASE0000429	1	AGT015	2026-04-22	PARTIALLY_PAID	₹27,900	₹21,960
+CASE0000589	2	AGT006	2026-05-19 (27 days later)	PARTIALLY_PAID	₹25,400	₹9,120
+CASE0000842	3	AGT006	2026-07-06 (48 days later)	ASSIGNED	₹34,200	₹570
+Exactly the flow you described: same loan, three separate cases, each with its own bank-set target, arriving on its own schedule — not decided by the agency.
+
+## What changed structurally
+
+    loans.installment_plan (new column) — the bank's own split, e.g. [27900, 25400, 34200], always summing to overdue_amount. 1-4 installments, scaled by loan size (<₹30k → 1, up to ≥₹150k → 4).
+    cases.installment_number (new column) — which installment this case represents (1, 2, 3...).
+    Case creation and visit simulation are now one chronological, event-driven pass instead of two separate phases — this was required because installment N+1's arrival date depends on installment N's actual visit outcomes (specifically its last reported PTP date), which didn't exist yet under the old "generate all cases, then all visits" structure.
+    Next-installment timing: if the closing case had a PTP on record, the next installment arrives ~0-3 days after that promised date. If it closed with no PTP at all (clean full payment, or a refusal with nothing promised), it falls back to the bank's own ~30-day cadence.
+
+## Validated
+
+    847 cases across 520 loans (262 loans got 1 installment, 177 got 2, 65 got 3, 9 got all 4) — installment_number and per-loan case counts match exactly.
+    Gap between successive installments: median 43 days (mix of PTP-driven and 30-day-fallback timing, plus each installment's own resolution window).
+    Status distribution still healthy (~80% terminal).
+    Zero orphaned foreign keys across cases/visits/loans/customers/agents.
+One thing to flag: total case volume grew from 704 → 847 and visits from 2983 → 3460, since installments now generate genuinely more cases per loan than the old semi-random re-opening logic did. Your Phase 0 numbers will shift again — worth one more re-run of those checks.
+
+
+
+
+
+## Tiers
+tier is a 3-level skill/seniority bracket for each agent — TIER_1 (top performers), TIER_2 (mid), TIER_3 (developing) — and it's the single biggest lever in how the whole simulation treats an agent. In your actual data: 4 agents are TIER_1, 10 are TIER_2, 4 are TIER_3.
+
+What travels with tier:
+
+    ranking_score (0-100) — a continuous score correlated with tier but with real spread within each band, so it can differentiate two agents of the same tier: TIER_1 ranges 83-99 (mean 89), TIER_2 ranges 51-72 (mean 63), TIER_3 ranges 17-30 (mean 25). This is what the allocation scoring and mid-case switch logic actually use (not the discrete tier label directly), so two TIER_2 agents aren't treated as identical.
+
+    lifetime_collection_rate — this one is not tied to tier (generated independently, 0.2-0.7 uniformly). Notice AGT002 is TIER_3 but has 0.347 lifetime rate while AGT007 is TIER_2 with only 0.232 — deliberately not perfectly correlated, so it's a genuinely separate signal, not just a proxy for tier.
+
+    specialization (GENERAL/LEGAL/NPA) and vehicle_type/languages_spoken — capability/coverage attributes, independent of tier.
+
+Why tier matters mechanically in the generator (so you know what signal to expect in EDA):
+
+    Outcome simulation — TIER_MULT = {TIER_1: 1.18, TIER_2: 1.0, TIER_3: 0.8} directly scales recovery_prob for every case that agent works. This is why we validated earlier that mean recovery rate goes TIER_1 (0.41) > TIER_2 (0.35) > TIER_3 (0.29) — tier is a deliberately strong, learnable driver of outcomes.
+
+    Allocation scoring — tier_mult is one of the multiplicative terms picking which agent gets a case in the first place.
+
+    Mid-case reassignment — when an agent fails (RTP/DISPUTE/empty PTPs), the replacement is chosen weighted toward higher tier/ranking_score — "swap in someone more capable" is executed via this exact mechanism.
+So in your feature table, tier (or better, the continuous ranking_score) should show up as one of the strongest predictors of recovery_rate — worth confirming that in your EDA bivariate checks.
+
+
+
+
+Confirmed present in the data. AGT001 is the clean example — starts TIER_2, dips briefly to TIER_3 after a bad week (Jan 19: collection_rate=0.0), then climbs steadily through consistently strong weeks (collection_rate 0.7-0.99) into TIER_1 by March and holds there. 14 of 18 agents show at least one genuine tier transition over the 6 months; the rest stayed stable, which is realistic too — not everyone needs to move.
+
+
+
+
+
+
+
+
+
+
+
+
+Fixed and fully validated:
+
+1. agents.csv now exactly matches its own walk's endpoint — 0 mismatches across all 18 agents (previously AGT004, AGT008, AGT009, etc. showed static tiers disconnected from their own performance history).
+
+2. Case outcomes are now causally driven by the agent's skill at the time, not their current/future standing — recomputing recovery_rate by agent tier as of each case's actual allocation week (not today's tier) now shows the clean pattern: TIER_1 0.438 → TIER_2 0.423 → TIER_3 0.260. This relationship exists because tier-at-that-date genuinely drove the simulation (via TIER_MULT looked up at day/visit_date), not because of a coincidental static label.
+
+What changed structurally
+    New: build_skill_walks() — an independent weekly ranking_score time series per agent (a slow personal drift + noise, bounded random walk), generated before any case exists.
+
+    Case allocation scoring, recovery_prob, and mid-case switch logic (all three places that used to read the static agents.tier) now call skill_at(walks, agent_id, date) — looking up the agent's skill as of that specific date.
+
+    agent_performance no longer re-derives ranking_score from that week's collection_rate (the circular version) — it just reports the same walk that already drove outcomes, alongside the actually-observed visit stats. 
+    
+    Cause and effect are now separated correctly: skill (latent, independent) → visit outcomes (observed) → agent_performance (reports both).
+
+    agents.csv's tier/ranking_score is set after generation, to the walk's final (this) week — so "current standing" is always genuinely current.
+This was a real correctness fix, not cosmetic — your trailing-performance features will now show a real, causally-grounded relationship to outcomes instead of a noisy, disconnected one.
+
+Yes, confirmed with a real example — AGT016 declined from TIER_1 (Dec 2025 through March 2026) to TIER_2 (settled in from May 2026 onward). Their current static tier in agents.csv is TIER_2, matching the walk's latest week.
+
+Look at their 5 most recent cases (allocated June 20 – July 6, 2026): all of these were allocated after the decline to TIER_2, so skill_at(walks, 'AGT016', day) correctly returned TIER_2 for every one of them — meaning:
+
+The allocation scoring treated AGT016 as a TIER_2 (not TIER_1) candidate when deciding whether to assign these cases to them.
+Their recovery_prob/outcome simulation for these cases used the weaker TIER_MULT["TIER_2"] = 1.0 multiplier, not the stronger TIER_MULT["TIER_1"] = 1.18 they would've gotten back in January.
+So yes — for any new case being allocated right now (or at any point in the simulation), the system always uses the agent's tier as of that moment, which for "today" is identical to whatever's sitting in agents.csv (since we set that static field to match the walk's current week). An agent who's declined shows up as weaker in new allocations; an agent who's improved shows up as stronger — both correctly reflect where they stand right now, not where they started 6 months ago.
+
+
+
+All 9 tables passed the full validation: primary key uniqueness, every foreign key relationship, cases/visits/installment_plan internal consistency, agent_performance ↔ agents walk-end consistency, beats consistency (and confirmed no leftover future-dated rows now that leave moved to its own table), and the new leave_requests table (valid ranges, future-only dates, requested-before-leave-starts, correct status values). End-to-end availability query for tomorrow works correctly: 17/18 present, AGT008 on approved leave.
+
+The dataset (5,000 customers, 6,200 loans, 21,281 cases, 97,096 visits, 342 beats, 18 leave requests) is in a clean, internally consistent, validated state — ready for Phase 0 (one more re-run, given the volume/mix changes) and then EDA.

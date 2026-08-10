@@ -1,0 +1,4 @@
+
+pip install pandas sqlalchemy psycopg2-binary scikit-learn numpy ortools jupyter matplotlib seaborn ipykernel
+python -m ipykernel install --user --name=tiq-ml-engine --display-name "TIQ ML Engine"
+jupyter notebook
